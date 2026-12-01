@@ -2,6 +2,7 @@
 //
 //   ./polypack_train --iterations 2000            # train from scratch (GPU if available)
 //   ./polypack_train --resume models/policy_latest.pt --iterations 500
+//   ./polypack_train --init models/policy.pt --out models/policy_ft.pt --lr 1e-4 --lr-final 0
 //   ./polypack_train --help
 //
 // Geometry stays exact: the network only *chooses* (bin, rotation, grid spot).
@@ -36,6 +37,10 @@ Output
                           <out>_latest.pt and <out>_log.csv next to it
   --resume PATH           continue from a checkpoint (environment and model
                           settings are taken from it)
+  --init PATH             fine-tune: start from a checkpoint's weights (and its
+                          environment/model settings) with a fresh optimizer and
+                          schedule. Its eval score is measured first, so <out>
+                          is only written when the new model beats it
 
 Run
   --device NAME           auto | cpu | cuda | cuda:N        (default auto)
@@ -57,6 +62,10 @@ PPO
   --micro-batch N (32)    split each minibatch into pieces of N samples for
                           the backward pass (same update, less GPU memory)
   --entropy-coef X (0.01)  --max-grad-norm X (0.5)
+  --lr-final X            learning rate at the last iteration; it goes linearly
+                          from --lr to this over the run (default: = --lr, constant)
+  --entropy-final X       entropy coefficient at the last iteration, linearly
+                          from --entropy-coef (default: = --entropy-coef)
 
 Environment (new runs only)
   --open-bins N (2)  --grid N (16)  --raster N (32)
@@ -146,6 +155,8 @@ int main(int argc, char** argv) {
     const std::string latestPath = siblingPath(outPath, "_latest.pt");
     const std::string logPath = siblingPath(outPath, "_log.csv");
     const std::string resumePath = args.str("resume", "");
+    const std::string initPath = args.str("init", "");
+    if (!resumePath.empty() && !initPath.empty()) throw std::invalid_argument("use --resume or --init, not both");
 
     const torch::Device device = pickDevice(args.str("device", "auto"));
     const int iterations = static_cast<int>(args.integer("iterations", 1000));
@@ -168,6 +179,8 @@ int main(int argc, char** argv) {
     if (minibatch < 1 || microBatch < 1) throw std::invalid_argument("--minibatch and --micro-batch must be >= 1");
     const double valueCoef = args.real("value-coef", 0.5);
     const double entropyCoef = args.real("entropy-coef", 0.01);
+    const double lrFinal = args.real("lr-final", lr);
+    const double entropyFinal = args.real("entropy-final", entropyCoef);
     const double maxGradNorm = args.real("max-grad-norm", 0.5);
 
     EnvConfig envConfig;
@@ -192,16 +205,23 @@ int main(int argc, char** argv) {
       envConfig = meta.env;
       std::cout << "Resuming from " << resumePath << " at iteration " << meta.iteration
                 << " (environment/model settings come from the checkpoint)\n";
+    } else if (!initPath.empty()) {
+      meta = loadCheckpointMeta(initPath);
+      envConfig = meta.env;
+      meta.bestEvalScore = 1e30;  // measured below on this run's evaluation episodes
+      std::cout << "Fine-tuning from " << initPath << " (iteration " << meta.iteration
+                << "; environment/model settings come from the checkpoint, optimizer is new)\n";
     }
     meta.env = envConfig;
     const PackingEnv prototype(envConfig);
-    if (resumePath.empty()) meta.model = modelConfigFor(prototype, channels);
+    if (resumePath.empty() && initPath.empty()) meta.model = modelConfigFor(prototype, channels);
 
     torch::manual_seed(seed);
     PolicyNet model(meta.model);
     model->to(device);
     torch::optim::Adam optimizer(model->parameters(), torch::optim::AdamOptions(lr).eps(1e-5));
     if (!resumePath.empty()) loadCheckpointWeights(resumePath, model, &optimizer, device);
+    if (!initPath.empty()) loadCheckpointWeights(initPath, model, nullptr, device);
 
     std::size_t parameterCount = 0;
     for (const torch::Tensor& p : model->parameters()) parameterCount += static_cast<std::size_t>(p.numel());
@@ -227,6 +247,13 @@ int main(int argc, char** argv) {
               << "Score = mean(bins used / offline bins), lower is better, 1.0 = matches offline\n"
               << "First-fit baseline: score " << baseline.meanRatio << " (" << baseline.meanBins
               << " bins, area lower bound " << baseline.meanLowerBound << ")\n";
+    if (!initPath.empty()) {
+      const EvalResult start =
+          evaluate(&model, envConfig, evalEpisodes, offlineBins, device, threads, "starting model", true);
+      meta.bestEvalScore = start.meanRatio;
+      std::cout << "Starting model: score " << start.meanRatio << " (" << start.meanBins
+                << " bins); " << outPath << " is written only when a later model beats it\n";
+    }
 
     const bool appendLog = !resumePath.empty() && std::filesystem::exists(logPath);
     if (std::filesystem::path(logPath).has_parent_path()) {
@@ -254,6 +281,13 @@ int main(int argc, char** argv) {
     for (int iter = firstIteration; iter < firstIteration + iterations; ++iter) {
       const auto iterStart = std::chrono::steady_clock::now();
       const double iterDone = iter - firstIteration;
+      // Linear schedules over this run: 0 at the first iteration, 1 at the last.
+      const double progress = iterations > 1 ? iterDone / (iterations - 1) : 1.0;
+      const double lrNow = lr + (lrFinal - lr) * progress;
+      const double entropyNow = entropyCoef + (entropyFinal - entropyCoef) * progress;
+      for (auto& group : optimizer.param_groups()) {
+        static_cast<torch::optim::AdamOptions&>(group.options()).lr(lrNow);
+      }
       const std::string iterText = "iter " + std::to_string(iter) + "/" + std::to_string(lastIteration);
 
       // ---- Collect a rollout -------------------------------------------------
@@ -370,7 +404,7 @@ int main(int argc, char** argv) {
             const torch::Tensor policyLoss =
                 -torch::min(ratio * adv, ratio.clamp(1.0 - clip, 1.0 + clip) * adv).mean();
             const torch::Tensor valueLoss = 0.5 * (out.value - bReturns.index_select(0, idx)).pow(2).mean();
-            const torch::Tensor loss = policyLoss + valueCoef * valueLoss - entropyCoef * entropy;
+            const torch::Tensor loss = policyLoss + valueCoef * valueLoss - entropyNow * entropy;
             (loss * share).backward();
 
             policyLossMb += share * policyLoss.item<double>();
@@ -430,7 +464,11 @@ int main(int argc, char** argv) {
       std::cout << std::fixed << std::setprecision(3) << "iter " << iter << " | steps " << meta.envSteps
                 << " | episodes " << finishedBins.size() << " bins " << meanBins << " (lb " << meanBound
                 << ") | pi " << policyLossSum / updates << " v " << valueLossSum / updates << " H "
-                << entropySum / updates << " kl " << klSum / updates << " | env " << envSeconds
+                << entropySum / updates << " kl " << klSum / updates;
+      if (lrFinal != lr || entropyFinal != entropyCoef) {
+        std::cout << std::setprecision(6) << " | lr " << lrNow << " ent-coef " << entropyNow << std::setprecision(3);
+      }
+      std::cout << " | env " << envSeconds
                 << "s learn " << learnSeconds << "s" << evalText << std::endl;
       runProgress.setDetail(iterText + " done");
       runProgress.set(iterDone + 1);

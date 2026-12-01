@@ -52,10 +52,13 @@ A CUDA libtorch also needs the NVIDIA driver and a CUDA toolkit (`nvcc`). The se
    scripts/train.sh                      # new run in the background, output in models/train.out
    scripts/train.sh --iterations 500     # extra options go to polypack_train
    scripts/train.sh --resume             # continue from models/policy_latest.pt
+   scripts/train.sh --finetune           # improve models/policy.pt (best result: models/policy_ft.pt)
    tail -f models/train.out              # watch
    pkill -f polypack_train               # stop
    ```
    Every program shows progress bars with elapsed time and an ETA (offline reference, baselines, the whole training run with the current iteration, evaluations); `tail -f models/train.out` shows them as one live line. The script rebuilds first, so pulled code is picked up. Its defaults are `--channels 64 --open-bins 4 --iterations 200 --eval-every 5` (4 open bins: a piece may go into any of the 4 most recent bins or a new one; the oldest is closed for good when a 5th opens); `./build/polypack_train --help` lists every option. Each minibatch's backward pass runs in pieces of `--micro-batch` samples (default 32): the update is the same, and it fits on small GPUs (a 256-sample minibatch at once needs several GB).
+
+   Fine-tuning (`--finetune`, i.e. `polypack_train --init models/policy.pt`) starts from the trained weights with a new optimizer, a learning rate falling linearly from 1e-4 to 0 and an entropy bonus falling from 0.003 to 0 over 150 iterations (`--lr-final`, `--entropy-final`), so the policy settles on its best behaviour instead of drifting around it. The starting model is scored first and `models/policy_ft.pt` is only written when a later model beats it.
 
    Training writes these files:
    * `models/policy.pt`: the best model so far, judged by the score on 8 fixed evaluation episodes
@@ -66,6 +69,7 @@ A CUDA libtorch also needs the NVIDIA driver and a CUDA toolkit (`nvcc`). The se
    ```sh
    scripts/evaluate.sh                   # models/policy.pt on the 8 eval episodes (fast: offline results are cached)
    scripts/evaluate.sh --latest          # models/policy_latest.pt instead
+   scripts/evaluate.sh --ft              # the fine-tuned models/policy_ft.pt (output: models/eval_ft.out)
    scripts/evaluate.sh --unseen          # 8 episodes never seen in training; offline reference takes ~2-3 h
                                          # the first time, so it runs in the background (models/eval_unseen.out)
    ```
