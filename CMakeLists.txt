@@ -65,14 +65,63 @@ endif()
 # --- Training (libtorch) -----------------------------------------------------
 # libtorch is picked up automatically from <repo>/libtorch (see
 # scripts/fetch_libtorch.sh); otherwise pass -DCMAKE_PREFIX_PATH=/path/to/libtorch.
+#
+# libtorch's own CMake config insists on a working CUDA compiler (nvcc) when
+# it is a CUDA build, although this project has no CUDA code: libtorch ships
+# every CUDA library it needs. With POLYPACK_TORCH_DIRECT the libraries are
+# linked directly instead, so no CUDA toolkit is needed (AUTO does that when
+# no working nvcc is found, e.g. under WSL or with a host compiler too new for
+# the installed nvcc).
 option(POLYPACK_BUILD_TRAINING "Build the libtorch training tools" ON)
+set(POLYPACK_LIBTORCH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libtorch" CACHE PATH
+    "libtorch directory (scripts/fetch_libtorch.sh puts it here)")
+set(POLYPACK_TORCH_DIRECT "AUTO" CACHE STRING
+    "Link libtorch directly instead of through its CMake config: AUTO, ON or OFF")
+set_property(CACHE POLYPACK_TORCH_DIRECT PROPERTY STRINGS AUTO ON OFF)
 if(POLYPACK_BUILD_TRAINING)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libtorch/share/cmake/Torch")
-    list(APPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/libtorch")
+  set(_lt "${POLYPACK_LIBTORCH_DIR}")
+  set(_torch_direct OFF)
+  if(EXISTS "${_lt}/lib/libtorch.so" AND EXISTS "${_lt}/include/torch")
+    if(POLYPACK_TORCH_DIRECT STREQUAL "ON")
+      set(_torch_direct ON)
+    elseif(POLYPACK_TORCH_DIRECT STREQUAL "AUTO" AND EXISTS "${_lt}/lib/libtorch_cuda.so")
+      include(CheckLanguage)
+      check_language(CUDA)
+      if(NOT CMAKE_CUDA_COMPILER)
+        set(_torch_direct ON)
+        message(STATUS "libtorch is a CUDA build and no working CUDA compiler was found: "
+                       "linking it directly (no CUDA toolkit needed)")
+      endif()
+    endif()
   endif()
-  find_package(Torch QUIET)
+
+  if(_torch_direct)
+    find_package(Threads REQUIRED)
+    add_library(polypack_torch INTERFACE)
+    target_include_directories(polypack_torch SYSTEM INTERFACE
+      "${_lt}/include" "${_lt}/include/torch/csrc/api/include")
+    target_compile_definitions(polypack_torch INTERFACE _GLIBCXX_USE_CXX11_ABI=1)
+    set(_torch_libs "${_lt}/lib/libtorch.so" "${_lt}/lib/libtorch_cpu.so" "${_lt}/lib/libc10.so")
+    if(EXISTS "${_lt}/lib/libtorch_cuda.so")
+      list(APPEND _torch_libs "${_lt}/lib/libtorch_cuda.so" "${_lt}/lib/libc10_cuda.so")
+    endif()
+    # Nothing here calls into libtorch_cuda directly, but it must still be
+    # loaded: loading it is what makes the GPU available. --as-needed (the
+    # Ubuntu default) would drop it.
+    target_link_options(polypack_torch INTERFACE "LINKER:--no-as-needed")
+    target_link_libraries(polypack_torch INTERFACE ${_torch_libs} Threads::Threads)
+    set(Torch_FOUND TRUE)
+    set(TORCH_LIBRARIES polypack_torch)
+    message(STATUS "libtorch linked directly from ${_lt}")
+  else()
+    if(EXISTS "${_lt}/share/cmake/Torch")
+      list(APPEND CMAKE_PREFIX_PATH "${_lt}")
+    endif()
+    find_package(Torch QUIET)
+  endif()
+
   if(Torch_FOUND)
-    message(STATUS "libtorch found (${Torch_DIR}): building polypack_train / polypack_evaluate")
+    message(STATUS "libtorch found: building polypack_train / polypack_evaluate / polypack_visualize")
     add_library(polypack_train_common STATIC train/model.cpp train/common.cpp)
     target_include_directories(polypack_train_common PUBLIC train)
     target_link_libraries(polypack_train_common PUBLIC polypack ${TORCH_LIBRARIES})
@@ -85,6 +134,9 @@ if(POLYPACK_BUILD_TRAINING)
     target_link_libraries(polypack_evaluate PRIVATE polypack_train_common)
     add_executable(polypack_visualize train/visualize.cpp)
     target_link_libraries(polypack_visualize PRIVATE polypack_train_common)
+    # Prints whether the GPU can be used (scripts/setup.sh runs it).
+    add_executable(polypack_device_check train/device_check.cpp)
+    target_link_libraries(polypack_device_check PRIVATE ${TORCH_LIBRARIES})
   else()
     message(STATUS "libtorch not found: training tools skipped "
                    "(pass -DCMAKE_PREFIX_PATH=/path/to/libtorch to enable)")

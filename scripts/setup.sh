@@ -66,8 +66,9 @@ fi
 echo "libtorch variant: $VARIANT"
 if [[ "$VARIANT" != "cpu" ]]; then
   [[ $HAS_GPU -eq 1 ]] || warn "CUDA libtorch requested but no NVIDIA GPU/driver is visible"
-  command -v nvcc >/dev/null 2>&1 \
-    || warn "nvcc not found: libtorch's CMake config needs a CUDA toolkit (e.g. sudo apt install nvidia-cuda-toolkit)"
+  # No CUDA toolkit is needed: libtorch ships its CUDA libraries, and without a
+  # working nvcc CMake links libtorch directly (POLYPACK_TORCH_DIRECT=AUTO).
+  command -v nvcc >/dev/null 2>&1 || echo "no CUDA toolkit (nvcc): fine, libtorch will be linked directly"
 fi
 
 # ---- 3. libtorch ----------------------------------------------------------------
@@ -94,10 +95,19 @@ if [[ $TESTS -eq 1 ]]; then
   ctest --test-dir build --output-on-failure
 fi
 
-step "Setup complete"
-for exe in polypack_train polypack_evaluate; do
+for exe in polypack_train polypack_evaluate polypack_device_check; do
   [[ -x "build/$exe" ]] || { warn "build/$exe was not built (libtorch not found?)"; exit 1; }
 done
+
+step "Checking the GPU"
+if ./build/polypack_device_check; then
+  :
+elif [[ $HAS_GPU -eq 1 && "$VARIANT" != "cpu" ]]; then
+  warn "an NVIDIA GPU is visible but libtorch cannot use it; training would run on the CPU."
+  warn "Retry with a fresh build: rm -rf build && scripts/setup.sh --no-tests"
+fi
+
+step "Setup complete"
 cat <<EOF
 Next:
   ./build/polypack_train --iterations 2000      # checkpoints go to models/ (committed to git)

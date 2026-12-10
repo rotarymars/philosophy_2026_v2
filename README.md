@@ -23,12 +23,13 @@ Online 2D bin packing of random polygons into 1x1 bins, with exact geometry and 
 scripts/setup.sh
 ```
 
-The script does five things:
+The script does six things:
 1. Installs missing packages with apt: build-essential, cmake, ninja-build, libgmp-dev, curl and unzip.
 2. Detects an NVIDIA GPU.
 3. Downloads libtorch and unzips it into `./libtorch` inside the repository. It picks the CUDA 12.4 build when a GPU is visible, and the CPU build otherwise. The folder is about 2 GB and is gitignored.
 4. Builds everything into `build/`.
 5. Runs the tests.
+6. Checks that libtorch can use the GPU (`build/polypack_device_check`).
 
 Options:
 
@@ -42,7 +43,17 @@ Options:
 
 To fetch libtorch on its own, run `scripts/fetch_libtorch.sh [cpu|cu124|...]`. CMake finds `./libtorch` automatically. To use a libtorch somewhere else, pass `-DCMAKE_PREFIX_PATH=/path/to/libtorch`.
 
-A CUDA libtorch also needs the NVIDIA driver and a CUDA toolkit (`nvcc`). The setup script warns if either is missing.
+A CUDA libtorch needs the NVIDIA driver, but no CUDA toolkit: libtorch ships the CUDA libraries it uses. Its own CMake config still asks for a working `nvcc`, so when there is none (or the installed `nvcc` rejects the C++ compiler), CMake links libtorch's libraries directly instead (`-DPOLYPACK_TORCH_DIRECT=AUTO`, the default; `ON` always does it, `OFF` never).
+
+### Windows
+
+Use WSL2 (Ubuntu inside Windows); nothing needs to change:
+1. In PowerShell as administrator: `wsl --install -d Ubuntu-24.04`, then reboot.
+2. Install the normal NVIDIA driver on Windows; do not install one inside Ubuntu. `nvidia-smi` in Ubuntu should list the GPU.
+3. In Ubuntu, clone into the Linux home folder (not `/mnt/c`, which is much slower) and run `scripts/setup.sh`.
+4. The viewer (`python3 viz/server.py`) opens in the Windows browser at http://localhost:8000.
+
+Keep the Ubuntu window open and Windows from sleeping during long runs; `scripts/train.sh --resume` continues after an interruption.
 
 ## Training
 
